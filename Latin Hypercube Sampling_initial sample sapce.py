@@ -1,37 +1,36 @@
+import argparse
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 from scipy.stats import qmc
 
-ranges = {
-    'Alginate': (0.5, 4),
-    'PVA': (5, 15),
-    'Glycerol': (0.5, 10),
-    'Gelatin': (5, 25)
-}
-n_components = len(ranges)
-n_samples = 10
+from hydrogel_common import ID, SCORE, COMPOSITION_COLUMNS, RHEOLOGY_COLUMNS, add_derived, load_config, save_json
 
-# Use SciPy's LatinHypercube
-sampler = qmc.LatinHypercube(d=n_components)
-lhs_samples = sampler.random(n=n_samples)
 
-names = list(ranges.keys())
-scaled = np.zeros_like(lhs_samples)
-for i, name in enumerate(names):
-    low, high = ranges[name]
-    scaled[:, i] = lhs_samples[:, i] * (high - low) + low
+def main():
+    parser = argparse.ArgumentParser(description="Generate the configured 25-formulation LHS design.")
+    parser.add_argument("--config")
+    parser.add_argument("--out", default="initial_design")
+    args = parser.parse_args()
+    config = load_config(args.config)
+    out = Path(args.out)
+    if out.exists() and any(out.iterdir()):
+        raise FileExistsError(f"{out} is not empty; choose a new output directory.")
+    out.mkdir(parents=True, exist_ok=True)
+    limits = np.array([config["composition_bounds"][c] for c in COMPOSITION_COLUMNS])
+    sampler = qmc.LatinHypercube(d=4, seed=config["seed"])
+    points = qmc.scale(sampler.random(config["initial_count"]), limits[:, 0], limits[:, 1])
+    frame = add_derived(pd.DataFrame(points, columns=COMPOSITION_COLUMNS))
+    frame.insert(0, ID, [f"S{i+1}" for i in range(len(frame))])
+    frame.to_csv(out / "initial_design_samples.csv", index=False, encoding="utf-8-sig")
+    template = frame[[ID] + COMPOSITION_COLUMNS].copy()
+    for column in RHEOLOGY_COLUMNS + [SCORE]:
+        template[column] = np.nan
+    template.to_csv(out / "initial_measurements_template.csv", index=False, encoding="utf-8-sig")
+    save_json(out / "design_settings.json", config)
+    print(f"Saved {len(frame)} LHS compositions to {out}")
 
-# Calculate Water so that sum to 100
-comps = []
-for row in scaled:
-    alg, pva, gly, gel = row
-    water = 100 - (alg + pva + gly + gel)
-    if 0 <= water <= 100:
-        comps.append([alg, pva, gly, gel, water])
 
-comps = np.array(comps)
-print(f"Generated {len(comps)} valid samples.")
-
-df_samples = pd.DataFrame(comps, columns=['Alginate', 'PVA', 'Glycerol', 'Gelatin', 'Water'])
-print(df_samples)
-df_samples.to_excel("initial_design_samples.xlsx", index=False)
+if __name__ == "__main__":
+    main()
