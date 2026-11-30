@@ -27,6 +27,10 @@ from sklearn.metrics import mean_squared_error, r2_score
 from sklearn.preprocessing import StandardScaler
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
+from hydrogel_prediction import (
+    COMPOSITION_COLUMNS, COMPOSITION_FEATURES, DERIVED_COLUMNS, FEATURE_COLUMNS,
+    RHEOLOGY_COLUMNS, add_derived, hb_pressure, predict_formulations,
+)
 
 VERSION = "1.1.0-reconstructed"
 INPUT_DATA_BASENAME = "Input data file-1.1"
@@ -34,11 +38,6 @@ DEFAULT_RUN_DIRECTORY = "al_run"
 ID = "Sample-ID"
 SCORE = "Enhanced_Score"
 PRESSURE = "ΔP_used (MPa)"
-COMPOSITION_COLUMNS = ["Alginate_wt%", "PVA_wt%", "Gelatin_wt%", "Glycerol_wt%"]
-DERIVED_COLUMNS = ["Total_polymer_wt%", "Polymer_over_Glycerol"]
-RHEOLOGY_COLUMNS = ["τy (Pa)", "τyd (Pa)", "n", "K", "G' at LVR", "G'' at LVR", "Loss Factor"]
-COMPOSITION_FEATURES = COMPOSITION_COLUMNS + DERIVED_COLUMNS
-FEATURE_COLUMNS = COMPOSITION_FEATURES + RHEOLOGY_COLUMNS
 MEASUREMENT_COLUMNS = [ID] + COMPOSITION_COLUMNS + RHEOLOGY_COLUMNS + [SCORE, PRESSURE]
 PROPOSAL_COLUMNS = COMPOSITION_COLUMNS + RHEOLOGY_COLUMNS + DERIVED_COLUMNS + [
     "Estimated_ΔP_HB (MPa)", "EI_Score", "Predicted_Score", "Predicted_Std",
@@ -172,14 +171,6 @@ def read_measurements(path: str | Path, sheet: str | int = 0) -> pd.DataFrame:
     return frame.dropna(how="all").reset_index(drop=True)
 
 
-def add_derived(frame: pd.DataFrame) -> pd.DataFrame:
-    result = frame.copy()
-    result["Total_polymer_wt%"] = result[COMPOSITION_COLUMNS[:3]].sum(axis=1)
-    result["Polymer_over_Glycerol"] = result["Total_polymer_wt%"] / result["Glycerol_wt%"]
-    result["Water_wt%"] = 100.0 - result[COMPOSITION_COLUMNS].sum(axis=1)
-    return result
-
-
 def prepare_measured_data(frame: pd.DataFrame, generate_ids: bool = False) -> pd.DataFrame:
     """Validate real observations; never fill unknown measurements with predictions."""
     frame = frame.dropna(how="all").reset_index(drop=True)
@@ -296,21 +287,6 @@ def expected_improvement(mu, sigma, best_observed: float, xi: float = 0.01) -> n
     return np.maximum(result, 0.0)
 
 
-def hb_pressure(frame: pd.DataFrame, geometry: dict) -> np.ndarray:
-    """Approximate HB nozzle pressure in MPa; blank when filament height is unknown."""
-    if geometry["line_height_mm"] is None:
-        return np.full(len(frame), np.nan)
-    radius = geometry["nozzle_radius_mm"] * 1e-3
-    length = geometry["nozzle_length_mm"] * 1e-3
-    area = geometry["line_width_mm"] * geometry["line_height_mm"] * 1e-6
-    flow = geometry["print_speed_mm_s"] * 1e-3 * area
-    gamma_app = 4.0 * flow / (np.pi * radius ** 3)
-    n = frame["n"].to_numpy(dtype=float)
-    gamma_wall = (3.0 * n + 1.0) / (4.0 * n) * gamma_app
-    tau_wall = frame["τy (Pa)"].to_numpy() + frame["K"].to_numpy() * gamma_wall ** n
-    return 2.0 * length / radius * tau_wall / 1e6
-
-
 def _next_ids(existing: list[str], count: int) -> list[str]:
     occupied = set(existing)
     numeric = [int(match.group(1)) for value in existing if (match := re.fullmatch(r"S(\d+)", value))]
@@ -348,22 +324,9 @@ def propose_candidates(models: dict, iteration: int, batch_size: int | None = No
             break
     if len(accepted) < config["pool_size"]:
         raise ValueError("Cannot draw the requested number of distinct valid formulations from the observed bounds.")
-    pool = add_derived(pd.DataFrame(accepted, columns=COMPOSITION_COLUMNS))
-    for column, model in models["rheology_models"].items():
-        pool[column] = model.predict(pool[COMPOSITION_FEATURES])
-    scaled = models["scaler"].transform(pool[FEATURE_COLUMNS])
-    means, deviations = [], []
-    for start in range(0, len(pool), 2000):
-        mean, deviation = models["gpr"].predict(scaled[start:start + 2000], return_std=True)
-        means.append(mean)
-        deviations.append(deviation)
-    pool["Predicted_Score"] = np.concatenate(means)
-    pool["Predicted_Std"] = np.concatenate(deviations)
+    pool = predict_formulations(pd.DataFrame(accepted, columns=COMPOSITION_COLUMNS), models)
     pool["EI_Score"] = expected_improvement(pool["Predicted_Score"], pool["Predicted_Std"], measured[SCORE].max(), config["xi"])
-    pool["Estimated_ΔP_HB (MPa)"] = hb_pressure(pool, config["geometry"])
     pressure_model = models["pressure_model"]
-    pool["Predicted_ΔP_used (MPa)"] = pressure_model.predict(scaled) if pressure_model is not None else np.nan
-    pool["P_used_over_HB_ratio"] = pool["Predicted_ΔP_used (MPa)"] / pool["Estimated_ΔP_HB (MPa)"].replace(0, np.nan)
     pool[ID] = ""
     selected_indices = pool["EI_Score"].sort_values(ascending=False, kind="stable").index[:batch_size]
     selected = pool.loc[selected_indices].copy().reset_index(drop=True)
